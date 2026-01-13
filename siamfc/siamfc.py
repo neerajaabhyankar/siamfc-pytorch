@@ -86,9 +86,14 @@ class TrackerSiamFC(Tracker):
             'context': 0.5,
             # inference parameters
             'scale_num': 3,
-            'scale_step': 1.0375,
+            'scale_step': 1.05,
             'scale_lr': 0.59,
-            'scale_penalty': 0.9745,
+            'scale_penalty': 0.975,
+            # aspect ratio parameters (set aspect_num=1 to disable aspect ratio search)
+            'aspect_num': 3,
+            'aspect_step': 1.2,
+            'aspect_lr': 0.59,
+            'aspect_penalty': 0.875,
             'window_influence': 0.176,
             'response_sz': 17,
             'response_up': 16,
@@ -102,7 +107,8 @@ class TrackerSiamFC(Tracker):
             'weight_decay': 5e-4,
             'momentum': 0.9,
             'r_pos': 16,
-            'r_neg': 0}
+            'r_neg': 0
+        }
         
         for key, val in kwargs.items():
             if key in cfg:
@@ -133,6 +139,19 @@ class TrackerSiamFC(Tracker):
             -(self.cfg.scale_num // 2),
             self.cfg.scale_num // 2, self.cfg.scale_num)
 
+        # search aspect ratio factors (width/height)
+        # aspect_ratio > 1 means wider, < 1 means taller
+        # If aspect_num == 1, aspect ratio search is disabled
+        if self.cfg.aspect_num == 1:
+            self.aspect_ratio_factors = np.array([1.0])
+        else:
+            self.aspect_ratio_factors = self.cfg.aspect_step ** np.linspace(
+                -(self.cfg.aspect_num // 2),
+                self.cfg.aspect_num // 2, self.cfg.aspect_num)
+        
+        # store current aspect ratio (width/height)
+        self.current_aspect_ratio = self.target_sz[1] / self.target_sz[0]  # w/h
+
         # exemplar and search sizes
         context = self.cfg.context * np.sum(self.target_sz)
         self.z_sz = np.sqrt(np.prod(self.target_sz + context))
@@ -156,12 +175,20 @@ class TrackerSiamFC(Tracker):
         # set to evaluation mode
         self.net.eval()
 
-        # search images
-        x = [ops.crop_and_resize(
-            img, self.center, self.x_sz * f,
-            out_size=self.cfg.instance_sz,
-            border_value=self.avg_color) for f in self.scale_factors]
-        x = np.stack(x, axis=0)
+        # search images: generate crops for all (scale, aspect_ratio) combinations
+        # aspect_ratio is relative to current aspect ratio
+        search_crops = []
+        for scale_factor in self.scale_factors:
+            for aspect_factor in self.aspect_ratio_factors:
+                # Compute absolute aspect ratio for this search
+                search_aspect_ratio = self.current_aspect_ratio * aspect_factor
+                crop = ops.crop_and_resize_with_aspect(
+                    img, self.center, self.x_sz * scale_factor, search_aspect_ratio,
+                    out_size=self.cfg.instance_sz,
+                    border_value=self.avg_color)
+                search_crops.append(crop)
+        
+        x = np.stack(search_crops, axis=0)
         x = torch.from_numpy(x).to(
             self.device).permute(0, 3, 1, 2).float()
         
@@ -170,19 +197,45 @@ class TrackerSiamFC(Tracker):
         responses = self.net.head(self.kernel, x)
         responses = responses.squeeze(1).cpu().numpy()
 
-        # upsample responses and penalize scale changes
-        responses = np.stack([cv2.resize(
-            u, (self.upscale_sz, self.upscale_sz),
-            interpolation=cv2.INTER_CUBIC)
-            for u in responses])
-        responses[:self.cfg.scale_num // 2] *= self.cfg.scale_penalty
-        responses[self.cfg.scale_num // 2 + 1:] *= self.cfg.scale_penalty
+        # Reshape to (aspect_num, scale_num, h, w)
+        responses = responses.reshape(
+            self.cfg.aspect_num, self.cfg.scale_num,
+            responses.shape[1], responses.shape[2])
 
-        # peak scale
-        scale_id = np.argmax(np.amax(responses, axis=(1, 2)))
+        # upsample responses and penalize scale/aspect changes
+        upsampled_responses = []
+        for aspect_id in range(self.cfg.aspect_num):
+            for scale_id in range(self.cfg.scale_num):
+                upsampled = cv2.resize(
+                    responses[aspect_id, scale_id],
+                    (self.upscale_sz, self.upscale_sz),
+                    interpolation=cv2.INTER_CUBIC)
+                # Apply penalties for non-central scales
+                if scale_id < self.cfg.scale_num // 2:
+                    upsampled *= self.cfg.scale_penalty
+                elif scale_id > self.cfg.scale_num // 2:
+                    upsampled *= self.cfg.scale_penalty
+                # Apply penalties for non-central aspect ratios (if aspect search enabled)
+                if self.cfg.aspect_num > 1:
+                    if aspect_id < self.cfg.aspect_num // 2:
+                        upsampled *= self.cfg.aspect_penalty
+                    elif aspect_id > self.cfg.aspect_num // 2:
+                        upsampled *= self.cfg.aspect_penalty
+                upsampled_responses.append(upsampled)
+        
+        responses = np.stack(upsampled_responses, axis=0)
+        responses = responses.reshape(
+            self.cfg.aspect_num, self.cfg.scale_num,
+            self.upscale_sz, self.upscale_sz)
+
+        # find best (aspect_id, scale_id, h, w)
+        best_idx = np.unravel_index(
+            np.argmax(responses),
+            responses.shape)
+        aspect_id, scale_id, peak_y, peak_x = best_idx
 
         # peak location
-        response = responses[scale_id]
+        response = responses[aspect_id, scale_id]
         response -= response.min()
         response /= response.sum() + 1e-16
         response = (1 - self.cfg.window_influence) * response + \
@@ -193,14 +246,36 @@ class TrackerSiamFC(Tracker):
         disp_in_response = np.array(loc) - (self.upscale_sz - 1) / 2
         disp_in_instance = disp_in_response * \
             self.cfg.total_stride / self.cfg.response_up
-        disp_in_image = disp_in_instance * self.x_sz * \
-            self.scale_factors[scale_id] / self.cfg.instance_sz
+        # Use the detected scale for coordinate conversion
+        detected_scale = self.scale_factors[scale_id]
+        effective_x_sz = self.x_sz * detected_scale
+        disp_in_image = disp_in_instance * effective_x_sz / self.cfg.instance_sz
         self.center += disp_in_image
 
-        # update target size
-        scale =  (1 - self.cfg.scale_lr) * 1.0 + \
+        # update target size: scale and aspect ratio separately
+        scale = (1 - self.cfg.scale_lr) * 1.0 + \
             self.cfg.scale_lr * self.scale_factors[scale_id]
-        self.target_sz *= scale
+        
+        # Update aspect ratio with learning rate (if aspect search enabled)
+        if self.cfg.aspect_num > 1:
+            detected_aspect_ratio = self.current_aspect_ratio * self.aspect_ratio_factors[aspect_id]
+            aspect_ratio_update = (1 - self.cfg.aspect_lr) * self.current_aspect_ratio + \
+                self.cfg.aspect_lr * detected_aspect_ratio
+        else:
+            # Aspect ratio search disabled: keep current aspect ratio
+            aspect_ratio_update = self.current_aspect_ratio
+        
+        # Update target size maintaining area
+        # target_sz = [height, width]
+        # area = height * width
+        # aspect_ratio = width / height
+        # So: height = sqrt(area / aspect_ratio), width = sqrt(area * aspect_ratio)
+        current_area = np.prod(self.target_sz) * scale * scale
+        self.target_sz[0] = np.sqrt(current_area / aspect_ratio_update)  # height
+        self.target_sz[1] = np.sqrt(current_area * aspect_ratio_update)  # width
+        self.current_aspect_ratio = aspect_ratio_update
+        
+        # Update search sizes
         self.z_sz *= scale
         self.x_sz *= scale
 
