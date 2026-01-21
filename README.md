@@ -40,12 +40,24 @@ The scores are comparable with state-of-the-art results on [GOT-10k leaderboard]
 
 ## Installation
 
+### Option 1: Install via pip (Recommended)
+
+Install directly from GitHub:
+
+```bash
+pip install git+https://github.com/neerajaabhyankar/siamfc-pytorch.git
+```
+
+This will automatically install all dependencies including PyTorch, OpenCV, and GOT-10k toolkit.
+
+### Option 2: Manual Installation
+
 Install Anaconda, then install dependencies:
 
 ```bash
 # install PyTorch >= 1.0
 conda install pytorch torchvision cudatoolkit=9.0 -c pytorch
-# intall OpenCV using menpo channel (otherwise the read data could be inaccurate)
+# install OpenCV using menpo channel (otherwise the read data could be inaccurate)
 conda install -c menpo opencv
 # install GOT-10k toolkit
 pip install got10k
