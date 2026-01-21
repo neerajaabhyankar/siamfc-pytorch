@@ -118,3 +118,68 @@ def crop_and_resize(img, center, size, out_size,
                        interpolation=interp)
 
     return patch
+
+
+def crop_and_resize_with_aspect(img, center, base_size, aspect_ratio, out_size,
+                                border_type=cv2.BORDER_CONSTANT,
+                                border_value=(0, 0, 0),
+                                interp=cv2.INTER_LINEAR):
+    """
+    Crop a rectangular region with specified aspect ratio and resize to out_size.
+    
+    Args:
+        img: Input image
+        center: Center point [y, x]
+        base_size: Base size (maintains area = base_size^2)
+        aspect_ratio: Width/height ratio (ar > 1 means wider, ar < 1 means taller)
+        out_size: Output size (will be square)
+        border_type: Border type for padding
+        border_value: Border value for padding
+        interp: Interpolation method
+    
+    Returns:
+        Resized patch (out_size x out_size)
+    """
+    # Compute width and height maintaining area = base_size^2
+    # If aspect_ratio = w/h, then w = h * ar
+    # Area = w * h = h^2 * ar = base_size^2
+    # So: h = base_size / sqrt(ar), w = base_size * sqrt(ar)
+    height = base_size / np.sqrt(aspect_ratio)
+    width = base_size * np.sqrt(aspect_ratio)
+    
+    # Convert to corners (0-indexed)
+    height = round(height)
+    width = round(width)
+    corners = np.array([
+        np.round(center[0] - (height - 1) / 2),  # top
+        np.round(center[1] - (width - 1) / 2),   # left
+        np.round(center[0] - (height - 1) / 2) + height,  # bottom
+        np.round(center[1] - (width - 1) / 2) + width      # right
+    ]).astype(int)
+    
+    # Pad image if necessary
+    pads = np.array([
+        -corners[0],  # top pad
+        -corners[1],  # left pad
+        corners[2] - img.shape[0],  # bottom pad
+        corners[3] - img.shape[1]   # right pad
+    ])
+    npad_top = max(0, int(pads[0]))
+    npad_left = max(0, int(pads[1]))
+    npad_bottom = max(0, int(pads[2]))
+    npad_right = max(0, int(pads[3]))
+    
+    if npad_top > 0 or npad_left > 0 or npad_bottom > 0 or npad_right > 0:
+        img = cv2.copyMakeBorder(
+            img, npad_top, npad_bottom, npad_left, npad_right,
+            border_type, value=border_value)
+    
+    # Crop image patch
+    corners = corners + np.array([npad_top, npad_left, npad_top, npad_left])
+    patch = img[corners[0]:corners[2], corners[1]:corners[3]]
+    
+    # Resize to out_size (square)
+    patch = cv2.resize(patch, (out_size, out_size),
+                       interpolation=interp)
+    
+    return patch
